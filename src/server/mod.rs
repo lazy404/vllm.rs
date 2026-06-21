@@ -1600,6 +1600,17 @@ async fn run_server_inner(
         println!("{}", format!("   - GET  /v1/usage").yellow());
         println!("{}", format!("   - POST /tokenize").yellow());
         println!("{}", format!("   - POST /detokenize").yellow());
+        println!(
+            "{}",
+            format!("📡 NLA (Natural Language Autoencoder) endpoints:").yellow()
+        );
+        println!("{}", format!("   - POST /nla/extract    — extract hidden states at a given layer").yellow());
+        if has_nla_av {
+            println!("{}", format!("   - POST /nla/verbalize  — verbalize a hidden-state vector via AV model").yellow());
+            println!("{}", format!("   - model 'nla-av' in /v1/chat/completions — augmented chat with NLA verbalization").yellow());
+        } else {
+            println!("{}", format!("   - POST /nla/verbalize  — (load --nla-av-model to enable)").yellow());
+        }
         println!("");
         println!(
             "🛑 {}",

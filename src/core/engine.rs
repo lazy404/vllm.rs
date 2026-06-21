@@ -1880,6 +1880,88 @@ impl LLMEngine {
     pub fn get_chat_template(&self) -> ChatTemplate {
         self.template.clone()
     }
+
+    /// Extract per-token hidden states at `extract_layer` for `input_text`.
+    /// Returns `(token_ids, Vec<[d_model] f32>)` — one vec per token.
+    /// Only supported for Qwen3 models.
+    pub fn extract_nla_hidden(
+        &mut self,
+        input_text: &str,
+        extract_layer: usize,
+    ) -> Result<(Vec<u32>, Vec<Vec<f32>>)> {
+        let tokens = self
+            .tokenizer
+            .encode_fast(input_text, true)
+            .map_err(candle_core::Error::wrap)?;
+        let token_ids: Vec<u32> = tokens.get_ids().to_vec();
+        if token_ids.is_empty() {
+            candle_core::bail!("NLA extract input cannot be empty");
+        }
+        if let Some(max_model_len) = self.econfig.max_model_len {
+            if token_ids.len() > max_model_len - 1 {
+                candle_core::bail!(
+                    "NLA extract input length {} exceeds max_model_len {}",
+                    token_ids.len(),
+                    max_model_len
+                );
+            }
+        }
+        let mut seq = Sequence::new(
+            token_ids.clone(),
+            self.econfig.block_size,
+            SamplingParams::default(),
+            &None,
+            -1,
+        );
+        let required_blocks = self.scheduler.block_manager.required_blocks(&seq);
+        let available_blocks = self.scheduler.block_manager.get_num_free_blocks();
+        if required_blocks > available_blocks {
+            candle_core::bail!(
+                "Insufficient KV cache blocks for NLA extraction ({} required, {} available)",
+                required_blocks,
+                available_blocks
+            );
+        }
+        self.scheduler.block_manager.allocate(&mut seq)?;
+
+        let result = match &mut *self.runners.write() {
+            RunnerType::Thread(model_runner) => {
+                model_runner.extract_hidden(&[&seq], extract_layer)
+            }
+            RunnerType::Process(_) => {
+                candle_core::bail!("NLA extraction is not supported in multi-process mode")
+            }
+        };
+
+        self.scheduler.block_manager.deallocate(&seq);
+        Ok((token_ids, result?))
+    }
+
+    /// Embed a token id slice using the model's embedding layer.
+    /// Used by the NLA verbalization pipeline to build the injected embed tensor
+    /// before submitting a generation request.
+    pub fn embed_tokens_for_nla(&self, token_ids: &[u32]) -> Result<candle_core::Tensor> {
+        let device = match &*self.runners.read() {
+            RunnerType::Thread(r) => r.device().clone(),
+            RunnerType::Process(_) => {
+                candle_core::bail!("embed_tokens_for_nla not supported in multi-process mode")
+            }
+        };
+        let t = candle_core::Tensor::from_vec(token_ids.to_vec(), (token_ids.len(),), &device)?;
+        match &*self.runners.read() {
+            RunnerType::Thread(r) => r.embed_tokens(&t),
+            RunnerType::Process(_) => unreachable!(),
+        }
+    }
+
+    /// Register pre-computed injected embeddings for a sequence before its
+    /// prefill runs. The runner's `try_apply_nla_embeds` picks them up and
+    /// removes them after one use.
+    pub fn register_nla_embeds_for_seq(&self, seq_id: usize, embeds: candle_core::Tensor) {
+        if let RunnerType::Thread(r) = &*self.runners.read() {
+            r.register_nla_embeds(seq_id, embeds);
+        }
+    }
 }
 
 #[cfg(test)]

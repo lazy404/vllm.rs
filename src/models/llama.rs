@@ -368,6 +368,54 @@ impl LLaMaForCausalLM {
         )
     }
 
+    pub fn forward_extract(
+        &self,
+        input_ids: &Tensor,
+        positions: &Tensor,
+        kv_caches: Option<&Vec<(Tensor, Tensor)>>,
+        input_metadata: &InputMetadata,
+        embeded_inputs: bool,
+        extract_layer: usize,
+    ) -> Result<Tensor> {
+        assert!(
+            extract_layer < self.layers.len(),
+            "extract_layer {} >= num_layers {}",
+            extract_layer,
+            self.layers.len()
+        );
+        let seqlens = input_metadata.seqlens.clone().unwrap_or_default();
+        let attention_mask = get_attention_causal_mask(
+            &self.device,
+            self.dtype,
+            positions,
+            seqlens,
+            self.config.sliding_window,
+            input_metadata.is_prefill,
+        );
+        let mut xs = if embeded_inputs {
+            input_ids.to_owned()
+        } else {
+            self.embed_forward(input_ids)?
+        };
+        if let Some(kv_caches) = kv_caches {
+            for ((k_cache, v_cache), (i, layer)) in
+                zip(kv_caches.iter(), self.layers.iter().enumerate())
+            {
+                xs = layer.forward(
+                    &xs,
+                    attention_mask.as_ref(),
+                    positions,
+                    Some((k_cache, v_cache)),
+                    input_metadata,
+                )?;
+                if i == extract_layer {
+                    return xs.to_dtype(DType::F32);
+                }
+            }
+        }
+        xs.to_dtype(DType::F32)
+    }
+
     pub fn get_vocab_size(&self) -> usize {
         self.vocab_size
     }

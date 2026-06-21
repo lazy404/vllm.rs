@@ -133,6 +133,9 @@ pub struct ModelRunner {
     /// Whether this runner is on the first rank (for logging)
     is_first_rank: bool,
     model_type: ModelType,
+    /// NLA: per-sequence pre-computed injected embeddings for the next prefill.
+    /// Keyed by seq_id. Consumed (removed) after one prefill use.
+    nla_prefill_embeds: parking_lot::RwLock<std::collections::HashMap<usize, candle_core::Tensor>>,
 }
 
 impl ModelRunner {
@@ -752,6 +755,7 @@ impl ModelRunner {
             transfer,
             is_first_rank: comm.rank() == 0,
             model_type,
+            nla_prefill_embeds: parking_lot::RwLock::new(std::collections::HashMap::new()),
         })
     }
 
@@ -973,12 +977,20 @@ impl ModelRunner {
         let images = images.as_ref();
 
         let _prefill_guard = set_linear_is_prefill(is_prefill);
+        let (forward_input, nla_embeds_active) = if is_prefill {
+            match self.try_apply_nla_embeds(&input_ids, &seqs)? {
+                Some(embeds) => (embeds, true),
+                None => (input_ids.clone(), false),
+            }
+        } else {
+            (input_ids.clone(), false)
+        };
         let logits = crate::model_call!(
             &self.model,
             forward,
-            (&input_ids, &positions, Some(&self.get_kv_cache()), &input_metadata),
+            (&forward_input, &positions, Some(&self.get_kv_cache()), &input_metadata),
             {
-                Qwen3 => false,
+                Qwen3 => nla_embeds_active,
                 Qwen3MoE => false,
                 Qwen3_5 => false,
                 Qwen3_5MoE => false,
@@ -1054,6 +1066,142 @@ impl ModelRunner {
         }
 
         Ok(outputs)
+    }
+
+    // ── NLA helpers ──────────────────────────────────────────────────────────
+
+    /// Register pre-computed injected embeddings for a sequence's next prefill.
+    /// The tensor must be `[seq_len, d_model]` float32.  Consumed after one use.
+    pub fn register_nla_embeds(&self, seq_id: usize, embeds: Tensor) {
+        self.nla_prefill_embeds.write().insert(seq_id, embeds);
+    }
+
+    pub fn device(&self) -> &candle_core::Device {
+        &self.device
+    }
+
+    /// Embed input_ids using the model's embedding layer.
+    /// Returns `[num_tokens, d_model]` in the model's native dtype.
+    /// Supports Qwen3/Qwen2.5, LLaMa. Bails for other architectures.
+    pub fn embed_tokens(&self, input_ids: &Tensor) -> Result<Tensor> {
+        match &self.model {
+            Model::Qwen3(m) => m.embed_forward(input_ids),
+            Model::LLaMa(m) => m.embed_forward(input_ids),
+            _ => candle_core::bail!(
+                "embed_tokens is not implemented for this model type in the NLA pipeline. \
+                 Supported: Qwen3/Qwen2.5, LLaMa."
+            ),
+        }
+    }
+
+    /// Extract hidden states from layer `extract_layer` for the given sequences.
+    /// Returns one `Vec<f32>` per token (flattened `[d_model]`) concatenated
+    /// across all sequences in prefill order.
+    ///
+    /// Caller is responsible for slicing per-sequence using `seq.len()`.
+    /// Supports Qwen3/Qwen2.5, Qwen3MoE, LLaMa.
+    pub fn extract_hidden(
+        &self,
+        seqs: &[&Sequence],
+        extract_layer: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        let (input_ids, positions, input_metadata) = self.prepare_prefill(seqs)?;
+
+        let _guard = crate::models::layers::linear::set_linear_is_prefill(true);
+        let kv = self.get_kv_cache();
+        let hidden = match &self.model {
+            Model::Qwen3(m) => m.forward_extract(
+                &input_ids,
+                &positions,
+                Some(&kv),
+                &input_metadata,
+                false,
+                extract_layer,
+            )?,
+            Model::LLaMa(m) => m.forward_extract(
+                &input_ids,
+                &positions,
+                Some(&kv),
+                &input_metadata,
+                false,
+                extract_layer,
+            )?,
+            _ => candle_core::bail!(
+                "extract_hidden is not implemented for this model type in the NLA pipeline. \
+                 Supported: Qwen3/Qwen2.5, LLaMa."
+            ),
+        };
+        // hidden: [total_tokens, d_model] float32
+        let d_model = hidden.dim(1)?;
+        let total = hidden.dim(0)?;
+        let flat = hidden.reshape((total * d_model,))?.to_vec1::<f32>()?;
+
+        let mut out = Vec::new();
+        let mut offset = 0;
+        for seq in seqs {
+            let len = seq.len().saturating_sub(seq.num_cached_tokens);
+            for _ in 0..len {
+                out.push(flat[offset..offset + d_model].to_vec());
+                offset += d_model;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Check if any sequences have registered NLA embeds. If so, embed all
+    /// input_ids normally, replace the injection-site rows, and return the
+    /// modified embedding tensor (to be passed with `embeded_inputs=true`).
+    ///
+    /// Returns `None` if no NLA embeds are registered (normal path).
+    fn try_apply_nla_embeds(
+        &self,
+        input_ids: &Tensor,
+        seqs: &Seqs<'_>,
+    ) -> Result<Option<Tensor>> {
+        let seqs_ref = match seqs {
+            Seqs::SeqRefs(s) => s,
+            _ => return Ok(None),
+        };
+
+        let has_nla = {
+            let map = self.nla_prefill_embeds.read();
+            seqs_ref.iter().any(|seq| map.contains_key(&seq.id))
+        };
+        if !has_nla {
+            return Ok(None);
+        }
+
+        // Get standard token embeddings for the whole batch [total_tokens, d_model].
+        let base_embeds = self.embed_tokens(input_ids)?;
+        let d_model = base_embeds.dim(1)?;
+        let dtype = base_embeds.dtype();
+        let device = base_embeds.device().clone();
+        let total_tokens = base_embeds.dim(0)?;
+
+        // Work on a flat f32 Vec so we can do arbitrary row replacement.
+        let mut flat = base_embeds
+            .to_dtype(DType::F32)?
+            .reshape((total_tokens * d_model,))?
+            .to_vec1::<f32>()?;
+
+        let mut token_offset = 0usize;
+        for seq in seqs_ref.iter() {
+            let seq_len = seq.len().saturating_sub(seq.num_cached_tokens);
+            if let Some(nla_emb) = self.nla_prefill_embeds.write().remove(&seq.id) {
+                // nla_emb: [seq_len, d_model] float32 — overwrite those rows.
+                let nla_flat = nla_emb
+                    .to_dtype(DType::F32)?
+                    .reshape((seq_len * d_model,))?
+                    .to_vec1::<f32>()?;
+                let start = token_offset * d_model;
+                flat[start..start + nla_flat.len()].copy_from_slice(&nla_flat);
+            }
+            token_offset += seq_len;
+        }
+
+        let embeds =
+            Tensor::from_vec(flat, (total_tokens, d_model), &device)?.to_dtype(dtype)?;
+        Ok(Some(embeds))
     }
 
     fn prepare_block_tables<'a, I, S>(&self, seqs: I) -> Result<Tensor>

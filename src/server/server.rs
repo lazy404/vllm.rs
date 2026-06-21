@@ -372,6 +372,20 @@ pub async fn chat_completion(
     );
 
     let model_id = request.model.clone().unwrap_or("default".to_string());
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+
+    // ── NLA-AV intercept ─────────────────────────────────────────────────────
+    // When the client selects model "nla-av", treat the last user message as
+    // either a JSON float array (hidden state → verbalize) or plain text
+    // (forward as regular generation to the AV engine).
+    if model_id == "nla-av" {
+        return nla_av_chat_completion(data, request.0, created).await;
+    }
+    // ─────────────────────────────────────────────────────────────────────────
+
     let max_tokens = request
         .max_tokens
         .unwrap_or(data.econfig.max_tokens.unwrap_or(16384));
@@ -481,11 +495,6 @@ pub async fn chat_completion(
             return ChatResponder::InternalError(format!("Internal server error {:?}", e));
         }
     };
-
-    let created = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
 
     {
         let engine = data.engine.read();
@@ -1895,4 +1904,256 @@ mod tests {
 
         assert!(validate_openai_tool_messages(&messages).is_ok());
     }
+}
+
+// ── NLA-AV chat completion ────────────────────────────────────────────────────
+
+/// Two-pass NLA-augmented chat completion.
+///
+/// Pass 1: run the base model normally → generate response text AND extract
+///         the last-token hidden state at the configured layer.
+/// Pass 2: verbalize that hidden state with the AV model.
+///
+/// Returns a single assistant message:
+///   [normal response]
+///
+///   ---
+///   **NLA (layer K — last token):** [verbalization]
+async fn nla_av_chat_completion(
+    data: std::sync::Arc<ServerData>,
+    request: ChatCompletionRequest,
+    created: u64,
+) -> ChatResponder {
+    use crate::core::engine::LLMEngine;
+    use crate::utils::config::SamplingParams;
+    use crate::utils::chat_template::Message;
+    use super::MessageContentType;
+
+    let (av_engine, nla_cfg) = match (&data.nla_av_engine, &data.nla_config) {
+        (Some(e), Some(c)) => (e.clone(), c.clone()),
+        _ => {
+            return ChatResponder::ValidationError(
+                "nla-av model not loaded — start server with --nla-av-model".to_string(),
+            );
+        }
+    };
+
+    let extract_layer = nla_cfg.extract_layer;
+    let max_tokens = request.max_tokens.unwrap_or(2048);
+    let temperature = request.temperature.unwrap_or(1.0);
+
+    // Build a Message list for the base model's chat template.
+    let messages: Vec<Message> = request
+        .messages
+        .iter()
+        .map(|m| {
+            let content = m
+                .content
+                .as_ref()
+                .map(|c| match c {
+                    MessageContentType::PureText(t) => t.clone(),
+                    _ => String::new(),
+                })
+                .unwrap_or_default();
+            Message {
+                role: m.role.clone(),
+                content,
+                num_images: 0,
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            }
+        })
+        .collect();
+
+    // The raw text of the last user message — used for extraction.
+    let last_user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .map(|m| m.content.clone())
+        .unwrap_or_default();
+
+    // ── Pass 1a: normal generation on the base model ──────────────────────────
+    let params = SamplingParams {
+        max_tokens: Some(max_tokens),
+        temperature: Some(temperature),
+        ..SamplingParams::default()
+    };
+
+    let preprocessed = {
+        let engine = data.engine.read();
+        match engine.preprocess(
+            std::slice::from_ref(&params),
+            std::slice::from_ref(&messages),
+            &[],
+            false,
+        ) {
+            Ok(mut p) => p.pop().expect("preprocess returned 0 items"),
+            Err(e) => {
+                return ChatResponder::InternalError(format!("preprocess failed: {e:?}"));
+            }
+        }
+    };
+
+    let receivers = {
+        let mut engine = data.engine.write();
+        match engine.generate_sync(vec![preprocessed], None, &None) {
+            Ok(r) => r,
+            Err(e) => {
+                return ChatResponder::InternalError(format!("generate_sync failed: {e:?}"));
+            }
+        }
+    };
+
+    let base_tokenizer = Arc::new(data.engine.read().tokenizer.clone());
+    let normal_response = match LLMEngine::collect_sync_results(receivers, base_tokenizer, None).await {
+        Ok(mut results) => results.pop().map(|o| o.decode_output).unwrap_or_default(),
+        Err(e) => {
+            return ChatResponder::InternalError(format!("collect results failed: {e:?}"));
+        }
+    };
+
+    // ── Pass 1b: extract last-token hidden state from the base model ──────────
+    let last_hidden: Option<Vec<f32>> = if !last_user_text.is_empty() {
+        match data.engine.write().extract_nla_hidden(&last_user_text, extract_layer) {
+            Ok((_, hidden_states)) => hidden_states.into_iter().last(),
+            Err(e) => {
+                crate::log_error!("NLA extraction failed (skipping verbalization): {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // ── Pass 2: verbalize the hidden state with the AV model ──────────────────
+    let verbalization: Option<String> = if let Some(hidden_state) = last_hidden {
+        let verbalized = verbalize_hidden_state(
+            &av_engine,
+            &nla_cfg,
+            &hidden_state,
+            200,
+            nla_cfg.injection_scale,
+        )
+        .await;
+        match verbalized {
+            Ok(text) => Some(text),
+            Err(e) => {
+                crate::log_error!("NLA verbalization failed (skipping): {e:?}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // ── Combine into a single response ────────────────────────────────────────
+    let combined = if let Some(v) = verbalization {
+        format!(
+            "{}\n\n---\n**NLA (layer {} — last prompt token):** {}",
+            normal_response.trim(),
+            extract_layer,
+            v.trim()
+        )
+    } else {
+        normal_response.clone()
+    };
+
+    let completion_tokens = combined.split_whitespace().count();
+    ChatResponder::Completion(ChatCompletionResponse {
+        id: "cmpl-nla-".to_string() + &uuid::Uuid::new_v4().to_string()[..8],
+        object: "chat.completion",
+        created,
+        model: "nla-av".to_string(),
+        choices: vec![ChatChoice {
+            index: 0,
+            message: ChatResponseMessage {
+                role: "assistant".to_string(),
+                content: Some(combined),
+                reasoning_content: None,
+                tool_calls: None,
+            },
+            finish_reason: Some("stop".to_string()),
+        }],
+        usage: Usage {
+            prompt_tokens: 0,
+            completion_tokens,
+            total_tokens: completion_tokens,
+            prompt_tokens_details: None,
+            completion_tokens_details: None,
+        },
+    })
+}
+
+/// Inject a hidden state into the AV model and generate verbalization text.
+async fn verbalize_hidden_state(
+    av_engine: &std::sync::Arc<parking_lot::RwLock<crate::core::engine::LLMEngine>>,
+    nla_cfg: &crate::nla::config::NlaConfig,
+    hidden_state: &[f32],
+    max_tokens: usize,
+    injection_scale: f32,
+) -> anyhow::Result<String> {
+    use crate::nla::injection::{find_injection_pos, prepare_injected_embeds};
+    use crate::core::engine::{LLMEngine, RequestType};
+    use crate::utils::config::SamplingParams;
+
+    let prompt_text = match &nla_cfg.av_prompt_template {
+        Some(tmpl) => tmpl.replace("{}", "\u{f8ff}"),
+        None => "<|im_start|>user\nActivation: \u{f8ff}<|im_end|>\n<|im_start|>assistant\n"
+            .to_string(),
+    };
+
+    let token_ids: Vec<u32> = {
+        let engine = av_engine.read();
+        engine
+            .tokenizer
+            .encode_fast(prompt_text.as_str(), true)
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+            .get_ids()
+            .to_vec()
+    };
+
+    let injection_pos = find_injection_pos(&token_ids, nla_cfg.injection_token_id)
+        .ok_or_else(|| anyhow::anyhow!("injection token not found in AV prompt"))?;
+
+    let base_embeds = av_engine
+        .read()
+        .embed_tokens_for_nla(&token_ids)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+    let injected =
+        prepare_injected_embeds(&base_embeds, hidden_state, injection_pos, injection_scale)?;
+
+    let params = SamplingParams {
+        max_tokens: Some(max_tokens),
+        temperature: Some(1.0),
+        ..SamplingParams::default()
+    };
+
+    let (seq_id, prompt_length, rx) = {
+        let mut engine = av_engine.write();
+        engine
+            .add_request_pretokenized(
+                &params,
+                &prompt_text,
+                token_ids,
+                RequestType::Completion,
+                &None,
+                -1,
+            )
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    };
+
+    av_engine
+        .read()
+        .register_nla_embeds_for_seq(seq_id, injected);
+
+    let tokenizer = Arc::new(av_engine.read().tokenizer.clone());
+    let mut results =
+        LLMEngine::collect_sync_results(vec![(seq_id, prompt_length, rx)], tokenizer, None)
+            .await
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+
+    Ok(results.pop().map(|o| o.decode_output).unwrap_or_default())
 }

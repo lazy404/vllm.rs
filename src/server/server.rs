@@ -1929,16 +1929,21 @@ async fn nla_av_chat_completion(
     use crate::utils::chat_template::Message;
     use super::MessageContentType;
 
-    let (av_engine, nla_cfg) = match (&data.nla_av_engine, &data.nla_config) {
-        (Some(e), Some(c)) => (e.clone(), c.clone()),
+    // Resolve AV engine: pre-loaded (eager) or create on demand (lazy).
+    enum AvEngineSource {
+        Eager(Arc<parking_lot::RwLock<LLMEngine>>, crate::nla::config::NlaConfig),
+        Lazy(Arc<tokio::sync::Mutex<super::NlaLazyConfig>>),
+    }
+    let av_source = match (&data.nla_av_engine, &data.nla_config, &data.nla_lazy) {
+        (Some(e), Some(c), _) => AvEngineSource::Eager(e.clone(), c.clone()),
+        (_, _, Some(lazy)) => AvEngineSource::Lazy(lazy.clone()),
         _ => {
             return ChatResponder::ValidationError(
-                "nla-av model not loaded — start server with --nla-av-model".to_string(),
+                "nla-av model not loaded — start server with --nla-av-model or --nla-lazy".to_string(),
             );
         }
     };
 
-    let extract_layer = nla_cfg.extract_layer;
     let max_tokens = request.max_tokens.unwrap_or(2048);
     let temperature = request.temperature.unwrap_or(1.0);
 
@@ -2014,76 +2019,179 @@ async fn nla_av_chat_completion(
         }
     };
 
-    // ── Pass 1b: extract last-token hidden state from the base model ──────────
-    let last_hidden: Option<Vec<f32>> = if !last_user_text.is_empty() {
-        match data.engine.write().extract_nla_hidden(&last_user_text, extract_layer) {
-            Ok((_, hidden_states)) => hidden_states.into_iter().last(),
-            Err(e) => {
-                crate::log_error!("NLA extraction failed (skipping verbalization): {e:?}");
-                None
-            }
+    // ── Pass 1b + Pass 2: extract hidden state, then verbalize ───────────────
+    // Lazy mode: the Mutex serializes AV instantiation so only one verbalization
+    // runs at a time, and the engine is dropped as soon as it's done.
+    let verbalization: Option<String> = match av_source {
+        AvEngineSource::Eager(av_engine, nla_cfg) => {
+            let extract_layer = nla_cfg.extract_layer;
+            let hidden = if !last_user_text.is_empty() {
+                match data.engine.write().extract_nla_hidden(&last_user_text, extract_layer) {
+                    Ok((_, hs)) => hs.into_iter().last(),
+                    Err(e) => { crate::log_error!("NLA extraction failed: {e:?}"); None }
+                }
+            } else { None };
+            if let Some(hs) = hidden {
+                match verbalize_hidden_state(&av_engine, &nla_cfg, &hs, 200, nla_cfg.injection_scale).await {
+                    Ok(t) => {
+                        crate::log_info!("NLA verbalization (layer {}): {}", extract_layer, t.trim());
+                        Some(format!("layer {} — last prompt token: {}", extract_layer, t.trim()))
+                    }
+                    Err(e) => { crate::log_error!("NLA verbalization failed (skipping): {e:?}"); None }
+                }
+            } else { None }
         }
-    } else {
-        None
+        AvEngineSource::Lazy(lazy_arc) => {
+            let _guard = lazy_arc.lock().await;
+            let lazy = &*_guard;
+            let extract_layer = lazy.nla_config.extract_layer;
+            let hidden = if !last_user_text.is_empty() {
+                match data.engine.write().extract_nla_hidden(&last_user_text, extract_layer) {
+                    Ok((_, hs)) => hs.into_iter().last(),
+                    Err(e) => { crate::log_error!("NLA extraction failed: {e:?}"); None }
+                }
+            } else { None };
+            if let Some(hs) = hidden {
+                crate::log_info!("NLA lazy: loading AV engine");
+                let av_engine = match LLMEngine::new(&lazy.av_econfig, lazy.dtype) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        crate::log_error!("Failed to create AV engine: {e:?}");
+                        return ChatResponder::InternalError(format!("AV engine init failed: {e:?}"));
+                    }
+                };
+                LLMEngine::start_engine(av_engine.clone());
+                let result = verbalize_hidden_state(&av_engine, &lazy.nla_config, &hs, 200, lazy.nla_config.injection_scale).await;
+                // av_engine Arc drops here — background thread will wind down
+                crate::log_info!("NLA lazy: AV engine dropped");
+                match result {
+                    Ok(t) => {
+                        crate::log_info!("NLA verbalization (layer {}): {}", extract_layer, t.trim());
+                        Some(format!("layer {} — last prompt token: {}", extract_layer, t.trim()))
+                    }
+                    Err(e) => { crate::log_error!("NLA verbalization failed (skipping): {e:?}"); None }
+                }
+            } else { None }
+        }
     };
 
-    // ── Pass 2: verbalize the hidden state with the AV model ──────────────────
-    let verbalization: Option<String> = if let Some(hidden_state) = last_hidden {
-        let verbalized = verbalize_hidden_state(
-            &av_engine,
-            &nla_cfg,
-            &hidden_state,
-            200,
-            nla_cfg.injection_scale,
-        )
-        .await;
-        match verbalized {
-            Ok(text) => Some(text),
-            Err(e) => {
-                crate::log_error!("NLA verbalization failed (skipping): {e:?}");
-                None
-            }
-        }
-    } else {
-        None
+    // Label for the combined response footer.
+    let extract_layer_label = match &data.nla_config {
+        Some(c) => c.extract_layer,
+        None => match &data.nla_lazy {
+            Some(lazy) => lazy.try_lock().map(|g| g.nla_config.extract_layer).unwrap_or(0),
+            None => 0,
+        },
     };
 
     // ── Combine into a single response ────────────────────────────────────────
     let combined = if let Some(v) = verbalization {
         format!(
-            "{}\n\n---\n**NLA (layer {} — last prompt token):** {}",
+            "{}\n\n---\n**NLA ({}):** {}",
             normal_response.trim(),
-            extract_layer,
-            v.trim()
+            extract_layer_label,
+            v
         )
     } else {
         normal_response.clone()
     };
 
+    let seq_id = created as usize; // stable id for this request
     let completion_tokens = combined.split_whitespace().count();
-    ChatResponder::Completion(ChatCompletionResponse {
-        id: "cmpl-nla-".to_string() + &uuid::Uuid::new_v4().to_string()[..8],
-        object: "chat.completion",
-        created,
-        model: "nla-av".to_string(),
-        choices: vec![ChatChoice {
-            index: 0,
-            message: ChatResponseMessage {
-                role: "assistant".to_string(),
-                content: Some(combined),
-                reasoning_content: None,
-                tool_calls: None,
+
+    if request.stream.unwrap_or(false) {
+        use crate::server::streaming::{ChatResponse, Streamer, StreamingStatus};
+        use std::time::Duration;
+
+        let (tx, rx) = flume::unbounded::<ChatResponse>();
+
+        // Role chunk
+        let _ = tx.send(ChatResponse::Chunk(ChatCompletionChunk {
+            id: format!("seq-nla-{seq_id}"),
+            object: "chat.completion.chunk",
+            created,
+            model: "nla-av".to_string(),
+            choices: vec![ChatChoiceChunk {
+                index: 0,
+                delta: Delta { role: Some("assistant".to_string()), content: None, reasoning_content: None, tool_calls: None },
+                finish_reason: None,
+                error: None,
+            }],
+            usage: None,
+        }));
+        // Content chunk
+        let _ = tx.send(ChatResponse::Chunk(ChatCompletionChunk {
+            id: format!("seq-nla-{seq_id}"),
+            object: "chat.completion.chunk",
+            created,
+            model: "nla-av".to_string(),
+            choices: vec![ChatChoiceChunk {
+                index: 0,
+                delta: Delta { role: None, content: Some(combined), reasoning_content: None, tool_calls: None },
+                finish_reason: None,
+                error: None,
+            }],
+            usage: None,
+        }));
+        // Final chunk
+        let _ = tx.send(ChatResponse::Chunk(ChatCompletionChunk {
+            id: format!("seq-nla-{seq_id}"),
+            object: "chat.completion.chunk",
+            created,
+            model: "nla-av".to_string(),
+            choices: vec![ChatChoiceChunk {
+                index: 0,
+                delta: Delta { role: None, content: None, reasoning_content: None, tool_calls: None },
+                finish_reason: Some("stop".to_string()),
+                error: None,
+            }],
+            usage: Some(Usage {
+                prompt_tokens: 0,
+                completion_tokens,
+                total_tokens: completion_tokens,
+                prompt_tokens_details: None,
+                completion_tokens_details: None,
+            }),
+        }));
+        let _ = tx.send(ChatResponse::Done);
+
+        ChatResponder::Streamer(
+            axum::response::sse::Sse::new(Streamer {
+                rx,
+                status: StreamingStatus::Uninitialized,
+                disconnect_tx: None,
+            })
+            .keep_alive(
+                axum::response::sse::KeepAlive::new()
+                    .interval(Duration::from_millis(100))
+                    .text("keep-alive-text"),
+            ),
+        )
+    } else {
+        ChatResponder::Completion(ChatCompletionResponse {
+            id: "cmpl-nla-".to_string() + &uuid::Uuid::new_v4().to_string()[..8],
+            object: "chat.completion",
+            created,
+            model: "nla-av".to_string(),
+            choices: vec![ChatChoice {
+                index: 0,
+                message: ChatResponseMessage {
+                    role: "assistant".to_string(),
+                    content: Some(combined),
+                    reasoning_content: None,
+                    tool_calls: None,
+                },
+                finish_reason: Some("stop".to_string()),
+            }],
+            usage: Usage {
+                prompt_tokens: 0,
+                completion_tokens,
+                total_tokens: completion_tokens,
+                prompt_tokens_details: None,
+                completion_tokens_details: None,
             },
-            finish_reason: Some("stop".to_string()),
-        }],
-        usage: Usage {
-            prompt_tokens: 0,
-            completion_tokens,
-            total_tokens: completion_tokens,
-            prompt_tokens_details: None,
-            completion_tokens_details: None,
-        },
-    })
+        })
+    }
 }
 
 /// Inject a hidden state into the AV model and generate verbalization text.
@@ -2098,10 +2206,16 @@ async fn verbalize_hidden_state(
     use crate::core::engine::{LLMEngine, RequestType};
     use crate::utils::config::SamplingParams;
 
+    let injection_char = nla_cfg
+        .injection_char
+        .as_deref()
+        .unwrap_or("\u{f8ff}");
     let prompt_text = match &nla_cfg.av_prompt_template {
-        Some(tmpl) => tmpl.replace("{}", "\u{f8ff}"),
-        None => "<|im_start|>user\nActivation: \u{f8ff}<|im_end|>\n<|im_start|>assistant\n"
-            .to_string(),
+        Some(tmpl) => tmpl.replace("{injection_char}", injection_char),
+        None => format!(
+            "<|im_start|>user\nActivation: {}<|im_end|>\n<|im_start|>assistant\n",
+            injection_char
+        ),
     };
 
     let token_ids: Vec<u32> = {

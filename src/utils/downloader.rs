@@ -251,6 +251,43 @@ mod tests {
     }
 }
 
+/// Download `nla_meta.yaml` for an NLA AV model.
+///
+/// `model_id` can be:
+/// - A local directory path → returns `<dir>/nla_meta.yaml`
+/// - A local file path (e.g. `.gguf`) → returns `<parent>/nla_meta.yaml`
+/// - An HF repo ID (e.g. `owner/repo`) → downloads via HF Hub and returns the cached path
+pub fn download_nla_meta(
+    model_id: &str,
+    hf_token: Option<String>,
+    hf_token_path: Option<String>,
+) -> Result<PathBuf> {
+    let local = Path::new(model_id);
+    if local.exists() {
+        let dir = if local.is_dir() {
+            local.to_path_buf()
+        } else {
+            local.parent().unwrap_or(Path::new(".")).to_path_buf()
+        };
+        return Ok(dir.join("nla_meta.yaml"));
+    }
+
+    // Not a local path — treat as HF repo ID.
+    crate::log_info!("Downloading nla_meta.yaml from HF repo {}", model_id);
+    let token = get_token(hf_token, hf_token_path).ok();
+    let mut builder = ApiBuilder::new().with_progress(false);
+    if let Some(t) = token {
+        builder = builder.with_token(Some(t));
+    }
+    let api = builder.build().map_err(candle_core::Error::wrap)?;
+    let repo = api.repo(Repo::with_revision(
+        model_id.to_string(),
+        RepoType::Model,
+        "main".to_string(),
+    ));
+    repo.get("nla_meta.yaml").map_err(candle_core::Error::wrap)
+}
+
 pub(crate) fn get_token(hf_token: Option<String>, hf_token_path: Option<String>) -> Result<String> {
     Ok(match (hf_token, hf_token_path) {
         (Some(envvar), None) => env::var(envvar)

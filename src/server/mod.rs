@@ -793,14 +793,24 @@ pub struct UsageResponse {
     pub session_status: String,
 }
 
+/// Config needed to construct the AV engine lazily (on first use).
+pub struct NlaLazyConfig {
+    pub av_econfig: EngineConfig,
+    pub nla_config: crate::nla::config::NlaConfig,
+    pub dtype: candle_core::DType,
+}
+
 pub struct ServerData {
     pub engine: Arc<RwLock<LLMEngine>>,
     pub econfig: EngineConfig,
     pub mcp_manager: Option<Arc<crate::mcp::McpClientManager>>,
-    /// Optional AV (Activation Verbalizer) model engine for NLA verbalization.
+    /// Pre-loaded AV engine (eager mode).
     pub nla_av_engine: Option<Arc<RwLock<LLMEngine>>>,
-    /// NLA sidecar config parsed from nla_meta.yaml alongside the AV checkpoint.
+    /// NLA sidecar config for the pre-loaded AV engine.
     pub nla_config: Option<crate::nla::config::NlaConfig>,
+    /// Lazy-mode: create AV engine on demand, drop after each request.
+    /// Serialized via Mutex so only one verbalization runs at a time.
+    pub nla_lazy: Option<Arc<tokio::sync::Mutex<NlaLazyConfig>>>,
 }
 
 trait ErrorToResponse: Serialize {
@@ -1021,6 +1031,14 @@ pub struct Args {
     /// GGUF lives inside an HF repo, or alone when it is a local file path.
     #[arg(long, default_value = None)]
     pub nla_av_file: Option<String>,
+
+    /// Load the NLA AV model lazily: create it on demand for each verbalization
+    /// request and drop it immediately afterwards. The main model stays loaded
+    /// but both models overlap in RAM only during the brief verbalization step,
+    /// which allows running on machines where keeping both loaded simultaneously
+    /// is not feasible.
+    #[arg(long, default_value_t = false)]
+    pub nla_lazy: bool,
 }
 
 impl Args {
@@ -1429,7 +1447,7 @@ pub async fn run_server(
     port: usize,
     with_ui_server: bool,
 ) -> Result<()> {
-    run_server_inner(engine, econfig, port, with_ui_server, None, None).await
+    run_server_inner(engine, econfig, port, with_ui_server, None, None, None).await
 }
 
 pub async fn run_server_with_nla(
@@ -1447,6 +1465,28 @@ pub async fn run_server_with_nla(
         with_ui_server,
         Some(nla_av_engine),
         Some(nla_config),
+        None,
+    )
+    .await
+}
+
+pub async fn run_server_with_nla_lazy(
+    engine: Arc<RwLock<LLMEngine>>,
+    econfig: EngineConfig,
+    port: usize,
+    with_ui_server: bool,
+    av_econfig: EngineConfig,
+    nla_config: crate::nla::config::NlaConfig,
+    dtype: candle_core::DType,
+) -> Result<()> {
+    run_server_inner(
+        engine,
+        econfig,
+        port,
+        with_ui_server,
+        None,
+        None,
+        Some(NlaLazyConfig { av_econfig, nla_config, dtype }),
     )
     .await
 }
@@ -1458,6 +1498,7 @@ async fn run_server_inner(
     with_ui_server: bool,
     nla_av_engine: Option<Arc<RwLock<LLMEngine>>>,
     nla_config: Option<crate::nla::config::NlaConfig>,
+    nla_lazy_config: Option<NlaLazyConfig>,
 ) -> Result<()> {
     use axum::extract::DefaultBodyLimit;
     let (has_vision, model_name, resolved_max_model_len) = {
@@ -1505,13 +1546,16 @@ async fn run_server_inner(
         None
     };
 
-    let has_nla_av = nla_av_engine.is_some();
+    let has_nla_av = nla_av_engine.is_some() || nla_lazy_config.is_some();
+    let nla_lazy = nla_lazy_config
+        .map(|c| Arc::new(tokio::sync::Mutex::new(c)));
     let server_data = ServerData {
         engine,
         econfig,
         mcp_manager,
         nla_av_engine,
         nla_config,
+        nla_lazy,
     };
 
     let cors = CorsLayer::new()

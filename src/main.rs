@@ -9,7 +9,7 @@ use xinfer::core::engine::StreamItem;
 use xinfer::core::engine::GLOBAL_RT;
 use xinfer::core::{engine::LLMEngine, GenerationOutput};
 use xinfer::log_error;
-use xinfer::server::run_server;
+use xinfer::server::{run_server, run_server_with_nla, run_server_with_nla_lazy};
 use xinfer::server::Args;
 use xinfer::transfer::{PdConfig, PdMethod, PdRole};
 use xinfer::utils::chat_template::Message;
@@ -233,7 +233,38 @@ async fn main() -> Result<()> {
 
     let engine = LLMEngine::new(&econfig, dtype)?;
     if let Some(port) = server_port {
-        run_server(engine.clone(), econfig.clone(), port, args.ui_server).await?;
+        if args.nla_av_model.is_some() || args.nla_av_file.is_some() {
+            // Locate (and possibly download) nla_meta.yaml.
+            let av_model_id = args
+                .nla_av_model
+                .as_deref()
+                .or(args.nla_av_file.as_deref())
+                .unwrap();
+            let nla_cfg_path = xinfer::utils::downloader::download_nla_meta(
+                av_model_id,
+                econfig.hf_token.clone(),
+                econfig.hf_token_path.clone(),
+            )
+            .map_err(|e| candle_core::Error::Msg(format!("Failed to locate nla_meta.yaml for '{}': {e}", av_model_id)))?;
+            let nla_config = xinfer::nla::config::NlaConfig::from_yaml(&nla_cfg_path)
+                .map_err(|e| candle_core::Error::Msg(format!("Failed to load nla_meta.yaml at {}: {e}", nla_cfg_path.display())))?;
+
+            let av_econfig = EngineConfig {
+                model_id: args.nla_av_model.clone(),
+                weight_path: None,
+                weight_file: args.nla_av_file.clone(),
+                ..econfig.clone()
+            };
+            if args.nla_lazy {
+                run_server_with_nla_lazy(engine.clone(), econfig.clone(), port, args.ui_server, av_econfig, nla_config, dtype).await?;
+            } else {
+                let av_engine = LLMEngine::new(&av_econfig, dtype)?;
+                LLMEngine::start_engine(av_engine.clone());
+                run_server_with_nla(engine.clone(), econfig.clone(), port, args.ui_server, av_engine, nla_config).await?;
+            }
+        } else {
+            run_server(engine.clone(), econfig.clone(), port, args.ui_server).await?;
+        }
         return Ok(());
     }
 

@@ -6,6 +6,7 @@ pub mod mcp;
 pub mod models;
 #[cfg(feature = "python")]
 pub mod py;
+pub mod nla;
 pub mod runner;
 pub mod server;
 pub mod tools;

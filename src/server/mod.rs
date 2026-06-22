@@ -793,10 +793,24 @@ pub struct UsageResponse {
     pub session_status: String,
 }
 
+/// Config needed to construct the AV engine lazily (on first use).
+pub struct NlaLazyConfig {
+    pub av_econfig: EngineConfig,
+    pub nla_config: crate::nla::config::NlaConfig,
+    pub dtype: candle_core::DType,
+}
+
 pub struct ServerData {
     pub engine: Arc<RwLock<LLMEngine>>,
     pub econfig: EngineConfig,
     pub mcp_manager: Option<Arc<crate::mcp::McpClientManager>>,
+    /// Pre-loaded AV engine (eager mode).
+    pub nla_av_engine: Option<Arc<RwLock<LLMEngine>>>,
+    /// NLA sidecar config for the pre-loaded AV engine.
+    pub nla_config: Option<crate::nla::config::NlaConfig>,
+    /// Lazy-mode: create AV engine on demand, drop after each request.
+    /// Serialized via Mutex so only one verbalization runs at a time.
+    pub nla_lazy: Option<Arc<tokio::sync::Mutex<NlaLazyConfig>>>,
 }
 
 trait ErrorToResponse: Serialize {
@@ -1007,6 +1021,24 @@ pub struct Args {
     /// Metal uses half of this value after rounding.
     #[arg(long, default_value_t = crate::utils::config::DEFAULT_PREFILL_CHUNK_SIZE)]
     pub prefill_chunk_size: usize,
+
+    /// HF-style checkpoint directory or HF repo id for the NLA Activation Verbalizer (AV) model.
+    /// When set, enables the /nla/verbalize endpoint.
+    #[arg(long, default_value = None)]
+    pub nla_av_model: Option<String>,
+
+    /// GGUF file for the NLA AV model. Use together with --nla-av-model when the
+    /// GGUF lives inside an HF repo, or alone when it is a local file path.
+    #[arg(long, default_value = None)]
+    pub nla_av_file: Option<String>,
+
+    /// Load the NLA AV model lazily: create it on demand for each verbalization
+    /// request and drop it immediately afterwards. The main model stays loaded
+    /// but both models overlap in RAM only during the brief verbalization step,
+    /// which allows running on machines where keeping both loaded simultaneously
+    /// is not feasible.
+    #[arg(long, default_value_t = false)]
+    pub nla_lazy: bool,
 }
 
 impl Args {
@@ -1415,6 +1447,59 @@ pub async fn run_server(
     port: usize,
     with_ui_server: bool,
 ) -> Result<()> {
+    run_server_inner(engine, econfig, port, with_ui_server, None, None, None).await
+}
+
+pub async fn run_server_with_nla(
+    engine: Arc<RwLock<LLMEngine>>,
+    econfig: EngineConfig,
+    port: usize,
+    with_ui_server: bool,
+    nla_av_engine: Arc<RwLock<LLMEngine>>,
+    nla_config: crate::nla::config::NlaConfig,
+) -> Result<()> {
+    run_server_inner(
+        engine,
+        econfig,
+        port,
+        with_ui_server,
+        Some(nla_av_engine),
+        Some(nla_config),
+        None,
+    )
+    .await
+}
+
+pub async fn run_server_with_nla_lazy(
+    engine: Arc<RwLock<LLMEngine>>,
+    econfig: EngineConfig,
+    port: usize,
+    with_ui_server: bool,
+    av_econfig: EngineConfig,
+    nla_config: crate::nla::config::NlaConfig,
+    dtype: candle_core::DType,
+) -> Result<()> {
+    run_server_inner(
+        engine,
+        econfig,
+        port,
+        with_ui_server,
+        None,
+        None,
+        Some(NlaLazyConfig { av_econfig, nla_config, dtype }),
+    )
+    .await
+}
+
+async fn run_server_inner(
+    engine: Arc<RwLock<LLMEngine>>,
+    econfig: EngineConfig,
+    port: usize,
+    with_ui_server: bool,
+    nla_av_engine: Option<Arc<RwLock<LLMEngine>>>,
+    nla_config: Option<crate::nla::config::NlaConfig>,
+    nla_lazy_config: Option<NlaLazyConfig>,
+) -> Result<()> {
     use axum::extract::DefaultBodyLimit;
     let (has_vision, model_name, resolved_max_model_len) = {
         let e = engine.read();
@@ -1461,10 +1546,16 @@ pub async fn run_server(
         None
     };
 
+    let has_nla_av = nla_av_engine.is_some() || nla_lazy_config.is_some();
+    let nla_lazy = nla_lazy_config
+        .map(|c| Arc::new(tokio::sync::Mutex::new(c)));
     let server_data = ServerData {
         engine,
         econfig,
         mcp_manager,
+        nla_av_engine,
+        nla_config,
+        nla_lazy,
     };
 
     let cors = CorsLayer::new()
@@ -1481,23 +1572,31 @@ pub async fn run_server(
                 } else {
                     vec!["text", "embedding"]
                 };
-                Json(json!({
-                    "object": "list",
-                    "data": [
-                        {
-                            "id": exposed_model_id,
-                            "object": "model",
-                            "created": std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as i64,
-                            "owned_by": "xinfer",
-                            "permission": [],
-                            "modalities": m,
-                            "max_model_len": exposed_max_model_len,
-                        }
-                    ]
-                }))
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_millis() as i64;
+                let mut data = vec![json!({
+                    "id": exposed_model_id,
+                    "object": "model",
+                    "created": ts,
+                    "owned_by": "xinfer",
+                    "permission": [],
+                    "modalities": m,
+                    "max_model_len": exposed_max_model_len,
+                })];
+                if has_nla_av {
+                    data.push(json!({
+                        "id": "nla-av",
+                        "object": "model",
+                        "created": ts,
+                        "owned_by": "xinfer",
+                        "permission": [],
+                        "modalities": ["text"],
+                        "description": "NLA Activation Verbalizer — paste a hidden-state JSON array to verbalize it",
+                    }));
+                }
+                Json(json!({ "object": "list", "data": data }))
             }),
         )
         .route("/v1/chat/completions", post(server::chat_completion))
@@ -1510,6 +1609,8 @@ pub async fn run_server(
         .route("/v1/usage", get(server::get_usage))
         .route("/tokenize", post(server::tokenize))
         .route("/detokenize", post(server::detokenize))
+        .route("/nla/extract", post(crate::nla::server::extract))
+        .route("/nla/verbalize", post(crate::nla::server::verbalize))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024)) // 100MB body size limit
         .layer(cors)
         .with_state(Arc::new(server_data));
@@ -1543,6 +1644,17 @@ pub async fn run_server(
         println!("{}", format!("   - GET  /v1/usage").yellow());
         println!("{}", format!("   - POST /tokenize").yellow());
         println!("{}", format!("   - POST /detokenize").yellow());
+        println!(
+            "{}",
+            format!("📡 NLA (Natural Language Autoencoder) endpoints:").yellow()
+        );
+        println!("{}", format!("   - POST /nla/extract    — extract hidden states at a given layer").yellow());
+        if has_nla_av {
+            println!("{}", format!("   - POST /nla/verbalize  — verbalize a hidden-state vector via AV model").yellow());
+            println!("{}", format!("   - model 'nla-av' in /v1/chat/completions — augmented chat with NLA verbalization").yellow());
+        } else {
+            println!("{}", format!("   - POST /nla/verbalize  — (load --nla-av-model to enable)").yellow());
+        }
         println!("");
         println!(
             "🛑 {}",
